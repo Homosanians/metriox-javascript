@@ -295,7 +295,7 @@ describe("events", () => {
     c.payment({ amount: 299.5, currency: "RUB" });
 
     const [good, bad] = await recorded();
-    expect(good).toMatchObject({ name: "app_payment", type: "payment", amount: 29900, currency: "RUB", plan: "pro" });
+    expect(good).toMatchObject({ name: "app_payment", type: "interaction", amount: 29900, currency: "RUB", plan: "pro" });
     expect(bad.amount).toBeUndefined();
     expect(warn).toHaveBeenCalledTimes(1);
   });

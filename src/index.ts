@@ -128,8 +128,8 @@ export interface MetrioxClient {
   page(name: string, props?: Record<string, any>): void;
   interaction(name: string, props?: Record<string, any>): void;
   /**
-   * Records `app_payment`. This is what the browser says, and a browser can be made to say anything, so
-   * reports of confirmed payments do not count it: those read `successful_payment`, which the bot sends.
+   * Records `app_payment`. This is what the browser says and not proof of payment, so it is kept apart from
+   * confirmed payments: it has its own name, and the category `interaction` rather than `payment`.
    */
   payment(props: PaymentProps): void;
   flush(): Promise<void>;
@@ -568,7 +568,7 @@ export function createClient(config: Config): StartableClient {
       // A price in the wrong unit would be added to the others without anybody noticing.
       const usable = Number.isSafeInteger(amount) && amount >= 0;
       if (!usable) console.warn(`[metriox] payment(): amount must be a whole number of the smallest unit, got ${amount}. Recorded without it.`);
-      record("payment", "app_payment", { ...props, ...(usable && { amount }), currency: String(currency || "").toUpperCase() });
+      record("interaction", "app_payment", { ...props, ...(usable && { amount }), currency: String(currency || "").toUpperCase() });
     },
     flush: () => delivery.flush(),
 
@@ -610,9 +610,9 @@ export function createClient(config: Config): StartableClient {
   return client;
 }
 
-/** The config without the options left undefined, which would otherwise replace their defaults. */
+/** The config without the options that are undefined or null, which would otherwise replace their defaults. */
 function defined(config: Config): Config {
-  return Object.fromEntries(Object.entries(config).filter(([, v]) => v !== undefined)) as unknown as Config;
+  return Object.fromEntries(Object.entries(config).filter(([, v]) => v != null)) as unknown as Config;
 }
 
 export function init(config: Config): MetrioxClient {

@@ -88,7 +88,7 @@ The source of the launch is added as well, when the address of the page names it
 
 `mx.payment({ amount, currency })` records `app_payment`. `amount` is a whole number of the smallest unit: 29900 for 299 roubles, 5 for 5 Telegram Stars (`XTR`). Sum the `amount` property to chart it, and filter by `currency`.
 
-This is not proof of payment. It comes from a browser, and a browser can be made to send anything. Reports of confirmed payments read `successful_payment`, which comes from the bot, and do not count `app_payment`.
+This is not proof of payment, because it comes from a browser. It is an `interaction` with its own name, and reports of confirmed payments do not count it.
 
 Fractions work in any property: `{ price: 299.5 }` can be summed. Keep money whole all the same, because Metriox stores a fraction with about seven digits.
 

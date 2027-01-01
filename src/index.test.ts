@@ -128,6 +128,17 @@ describe("init & transport", () => {
     expect(() => init({})).toThrow();
   });
 
+  it("treats an option set to null as left out", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 202 });
+    (globalThis as any).fetch = mockFetch;
+    const c = init({ botId: "b", auth: { initData: "x" }, maxBatch: null, maxQueue: null } as any);
+    c.track("a");
+    c.track("b");
+    await c.flush();
+    expect(mockFetch.mock.calls.flatMap((x) => JSON.parse(x[1].body).Events)).toHaveLength(2);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   it("init no longer demands a projectId the server refuses to trust", () => {
     // The endpoint has no ProjectId field: it resolves the project from the bot, deliberately, so
     // that a caller cannot write into someone else's project or bill it.

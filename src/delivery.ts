@@ -382,6 +382,8 @@ export function createDelivery(o: Options) {
         wake = null;
       } else if (outcome !== "hold") {
         attempt = failures = 0;
+        // Storage must not go on holding what has just been delivered.
+        if (!away) save(1);
       }
     }
   }

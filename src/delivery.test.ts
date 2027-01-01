@@ -336,6 +336,25 @@ describe("kept between launches", () => {
     expect(ingest.names()).toEqual(["orphan"]);
   });
 
+  it("does not resend delivered batches when the web view is killed half way through the queue", async () => {
+    await leaveOne("e0", initDataOf(1));
+    const first = fakeIngest((n) => (n < 3 ? { status: 202 } : "hang"));
+    const c = open({ maxBatch: 1 });
+    c.track("e1");
+    c.track("e2");
+    c.track("e3");
+    await settle();
+    expect(first.delivered()).toHaveLength(2);
+
+    newPageLoad(); // no pagehide
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    const second = fakeIngest();
+    await open().flush();
+    const again = second.names();
+    for (const e of first.delivered()) expect(again).not.toContain(e.EventName);
+    expect(again).toContain("e3");
+  });
+
   it("sends the rest when a hidden page comes back", async () => {
     let online = false;
     const ingest = fakeIngest(() => (online ? { status: 202 } : "offline"));
