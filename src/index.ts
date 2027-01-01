@@ -1,18 +1,36 @@
-﻿/** @format
+/** @format
  * MetrioxTG Web SDK (Telegram WebApp) - TypeScript
  */
+
+import { watchTelegram, watchPage, whenTelegramLoads } from "./auto.js";
+import { collectDynamicContext, collectStaticContext, hasDom, safe } from "./context.js";
+import { createDelivery, noLog } from "./delivery.js";
+import { tagTelegramLinks } from "./links.js";
+import { newVisit, onScreen, visitOf } from "./page.js";
+
+export { hasDom, collectStaticContext, collectDynamicContext } from "./context.js";
+export { classifyStatus, MAX_KEEPALIVE_BYTES, type SendOutcome } from "./delivery.js";
+export { tagTelegramLinks, type TagLinksOptions } from "./links.js";
 
 // =========================
 // Types
 // =========================
+/**
+ * `true` records every button and link, `"tagged"` only elements with a `data-mx` attribute.
+ * `data-mx-ignore` on an element or anything above it switches recording off there.
+ */
+export type ClickMode = boolean | "tagged";
+
 export type AutoOptionObject = {
   page?: boolean;
   nav?: boolean;
-  clicks?: boolean;
+  clicks?: ClickMode;
   forms?: boolean;
   errors?: boolean;
   /** Telegram WebApp lifecycle events (buttons, invoices, theme/viewport, activation). */
   tg?: boolean;
+  /** Opening, hiding and closing the app, with the time it was on screen. */
+  session?: boolean;
 };
 export type AutoOptions = boolean | AutoOptionObject;
 
@@ -41,6 +59,13 @@ export function coerceEventType(type?: string): EventType {
   return (EVENT_TYPES as readonly string[]).includes(type as string) ? (type as EventType) : "platform";
 }
 
+/** What `window.Telegram.WebApp` would say about the client, for apps that do not load Telegram's script. */
+export interface TelegramInfo {
+  platform?: string;
+  version?: string;
+  colorScheme?: string;
+}
+
 export interface Config {
   /**
    * Optional, and ignored by the ingest: the server resolves the owning project from `botId` and
@@ -51,7 +76,10 @@ export interface Config {
    */
   projectId?: string;
   botId: string;
-  // auth may be an object (sync) or a function that returns either an object or a Promise
+  /**
+   * The signed launch string, as an object or a function that returns one or a promise of one. Left out,
+   * it is read from `window.Telegram.WebApp.initData`.
+   */
   auth?: { initData?: string } | (() => { initData?: string } | Promise<{ initData?: string }>);
   flushMs?: number;
   maxBatch?: number;
@@ -75,6 +103,20 @@ export interface Config {
    * be the full URL of the WebApp endpoint, not just an origin.
    */
   endpoint?: string;
+
+  /** Platform, version and colour scheme when the app uses another library instead of `window.Telegram`. */
+  telegram?: TelegramInfo;
+
+  /** Writes to the console what was sent and what was refused and why. initData is never written. */
+  debug?: boolean;
+}
+
+/** `amount` is an integer in the currency's smallest unit: 29900 for 299 roubles, 5 for 5 Telegram Stars. */
+export interface PaymentProps {
+  amount: number;
+  /** ISO 4217 code, or XTR for Telegram Stars. */
+  currency: string;
+  [prop: string]: any;
 }
 
 export interface MetrioxClient {
@@ -85,8 +127,15 @@ export interface MetrioxClient {
   track(name: string, props?: Record<string, any>, options?: { text?: string; type?: EventType }): void;
   page(name: string, props?: Record<string, any>): void;
   interaction(name: string, props?: Record<string, any>): void;
+  /**
+   * Records `app_payment`. This is what the browser says, and a browser can be made to say anything, so
+   * reports of confirmed payments do not count it: those read `successful_payment`, which the bot sends.
+   */
+  payment(props: PaymentProps): void;
   flush(): Promise<void>;
+  /** Sends what is queued and stops recording. */
   shutdown(): void;
+  readonly botId?: string;
 }
 
 // =========================
@@ -98,7 +147,7 @@ const SDK_NAME = "metriox-tg-webapp";
 
 // Must track package.json. The server promotes this into $source.sdk_version precisely so a bad
 // rollout is diagnosable from the data, which only works if the number moves when the wire does.
-const SDK_VERSION = "2.0.0";
+const SDK_VERSION = "2.1.0";
 
 const DEFAULTS = {
   flushMs: 5000,
@@ -113,10 +162,6 @@ const DEFAULTS = {
 // =========================
 // Helpers
 // =========================
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
 function uuid() {
   // Prefer native randomUUID when available
   const rnd = globalThis.crypto as any;
@@ -155,6 +200,7 @@ function clampString(value: unknown, maxLen: number = MAX_PROP_STRING_LEN) {
 
 export function splitProps(props?: Record<string, any>) {
   const s: Record<string, any> = {};
+  const f: Record<string, number> = {};
   const l: Record<string, number> = {};
   const b: Record<string, boolean> = {};
   if (!props) return {};
@@ -172,7 +218,13 @@ export function splitProps(props?: Record<string, any>) {
     }
     if (typeof v === "number") {
       if (Number.isInteger(v) && Number.isSafeInteger(v)) l[k] = v as number;
-      else s[k] = clampString(String(v));
+      else {
+        // Sent twice on purpose. A server that has no PropsFloat ignores it without a word, and the text
+        // is what it would have kept before; a server that has it keeps the number and drops the text.
+        // The server stores 32 bits, so a number that would come back changed goes as text only.
+        s[k] = String(v);
+        if (Number.isFinite(v) && parseFloat(Math.fround(v).toPrecision(7)) === v) f[k] = v;
+      }
       continue;
     }
 
@@ -185,124 +237,16 @@ export function splitProps(props?: Record<string, any>) {
 
   const out: Record<string, any> = {};
   if (Object.keys(s).length) out.PropsString = s;
+  if (Object.keys(f).length) out.PropsFloat = f;
   if (Object.keys(l).length) out.PropsLong = l;
   if (Object.keys(b).length) out.PropsBool = b;
   return out;
 }
 
 export function mergeAuto(auto: AutoOptions) {
-  if (auto === true) return { page: true, nav: true, clicks: true, forms: true, errors: true, tg: true };
-  if (!auto) return { page: false, nav: false, clicks: false, forms: false, errors: false, tg: false };
-  return {
-    page: !!auto.page,
-    nav: !!auto.nav,
-    clicks: !!auto.clicks,
-    forms: !!auto.forms,
-    errors: !!auto.errors,
-    tg: !!auto.tg,
-  };
-}
-
-// =========================
-// WebApp / browser context
-// =========================
-
-/**
- * True when there is a browser to instrument.
- *
- * Next, Nuxt, SvelteKit and Angular Universal all evaluate the module and run component setup on
- * the server first, where neither global exists. `init()` used to attach its unload listeners
- * unconditionally, so it threw a ReferenceError on every one of them — the SDK could not be called
- * from a component at all, only from inside an already-mounted callback.
- *
- * The failure was easy to miss because it happens during render: the framework reports its own
- * hydration error, and the SDK does not appear in the stack a developer reads first.
- */
-export function hasDom(): boolean {
-  return typeof window !== "undefined" && typeof document !== "undefined";
-}
-
-/** The Telegram bridge, or undefined — the SDK also loads in a plain browser and must not throw. */
-function tgWebApp(): any {
-  return (globalThis as any).Telegram?.WebApp;
-}
-
-function safe<T>(read: () => T): T | undefined {
-  try {
-    return read();
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Context that cannot change during a launch: which client, which device, which session.
- *
- * Key naming here is load-bearing. Since the ingest started stamping `EventOrigin = "platform"` on
- * this endpoint (audit A3) the promote-shim is *live* on WebApp events — a property literally named
- * `tg.<field>` gets lifted into the reserved `$tg` section whenever `<field>` is canonical. That is
- * a trap for exactly this data: `$tg.chat_type` already means *the message chat's* type, so a
- * WebApp key of that name would silently conflate two different fields. The server's own registry
- * keeps them apart as `webapp_chat_type`, and nothing below uses a `tg.` prefix for the same
- * reason — `tg_` is an ordinary custom key and stays at the top level.
- *
- * Every number is an integer on purpose. The WebApp wire contract carries string, long and bool
- * buckets only (`WebAppEvent` has no `PropsFloat`, and the mapper hardcodes it to null), so a
- * fractional value would be filed as a string and stop being aggregatable. Device pixel ratio is
- * therefore scaled by 100 rather than rounded away — 1.5 and 2.0 are different devices.
- */
-export function collectStaticContext(sessionId: string): Record<string, any> {
-  const wa = tgWebApp();
-  const nav: any = (globalThis as any).navigator;
-  const scr: any = (globalThis as any).screen;
-
-  const ctx: Record<string, any> = { session_id: sessionId };
-
-  if (wa) {
-    ctx.tg_platform = wa.platform;
-    ctx.tg_client_version = wa.version;
-    ctx.tg_color_scheme = wa.colorScheme;
-  }
-
-  if (nav) ctx.language = nav.language;
-  ctx.timezone = safe(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
-  ctx.referrer = safe(() => document.referrer) || undefined;
-
-  if (scr) {
-    ctx.screen_w = scr.width;
-    ctx.screen_h = scr.height;
-  }
-
-  const dpr = safe(() => (globalThis as any).devicePixelRatio);
-  if (typeof dpr === "number" && dpr > 0) ctx.dpr_x100 = Math.round(dpr * 100);
-
-  return ctx;
-}
-
-/**
- * Context that moves while the app is open. Read at enqueue time rather than at flush time, so a
- * batched event reports the viewport it actually happened in.
- */
-export function collectDynamicContext(): Record<string, any> {
-  const wa = tgWebApp();
-  const ctx: Record<string, any> = {};
-
-  ctx.path = safe(() => location.pathname + location.search);
-
-  const w = safe(() => (globalThis as any).innerWidth);
-  const h = safe(() => (globalThis as any).innerHeight);
-  if (typeof w === "number") ctx.viewport_w = Math.round(w);
-  if (typeof h === "number") ctx.viewport_h = Math.round(h);
-
-  if (wa) {
-    if (typeof wa.viewportHeight === "number") ctx.tg_viewport_h = Math.round(wa.viewportHeight);
-    if (typeof wa.isExpanded === "boolean") ctx.tg_is_expanded = wa.isExpanded;
-    // Mini Apps 8.0+; absent on older clients, and absent is the honest answer there.
-    if (typeof wa.isFullscreen === "boolean") ctx.tg_is_fullscreen = wa.isFullscreen;
-    if (typeof wa.isActive === "boolean") ctx.tg_is_active = wa.isActive;
-  }
-
-  return ctx;
+  const on = (key: keyof AutoOptionObject) => auto === true || !!(auto && auto[key]);
+  const clicks: ClickMode = auto && auto !== true && auto.clicks === "tagged" ? "tagged" : on("clicks");
+  return { page: on("page"), nav: on("nav"), clicks, forms: on("forms"), errors: on("errors"), tg: on("tg"), session: on("session") };
 }
 
 // =========================
@@ -479,449 +423,208 @@ export async function telegramEventId(key: string): Promise<string> {
 }
 
 // =========================
-// Transport
+// Client
 // =========================
-function isSameOrigin(url: string) {
-  try {
-    return new URL(url, location.href).origin === location.origin;
-  } catch {
-    return false;
-  }
-}
 
-/** What the caller should do with a batch after an attempt. */
-export type SendOutcome = "sent" | "retry" | "drop";
-
-/**
- * Largest request body that may carry `keepalive`, with headroom under the browsers' 64KB cap.
- *
- * This matters more than it looks. `keepalive` is the only thing that lets a request outlive the
- * page, and it is the *sole* mechanism available here: `sendBeacon` is skipped because the ingest
- * is cross-origin, so the unload flush is a plain `fetch`. Over the cap the browser fails the
- * request outright rather than trimming it — so without this bound, the flush that fires when a
- * Mini App closes is precisely the one that silently loses its batch. A full 20-event batch of
- * max-length string properties reaches ~90KB, which is not a hypothetical margin.
- */
-export const MAX_KEEPALIVE_BYTES = 60 * 1024;
-
-function byteLength(value: string) {
-  return new TextEncoder().encode(value).length;
+/** A client that records nothing by itself until it is started, and can be started again after a stop. */
+export interface StartableClient extends MetrioxClient {
+  start(): void;
 }
 
 /**
- * Classifies an HTTP status the way the ingest means it.
+ * Builds a client without touching the page: no listeners, timers or requests until `start()`. React needs
+ * the two apart, because it may render a component and throw the result away. Use `init()` everywhere else.
  *
- * The server returns 4xx specifically so a permanently bad batch stops being retried — its own
- * comment says so where it rejects every event in a request (audit A2/A8). This SDK ignored that
- * and re-queued on *any* non-2xx, so an unauthorized or over-quota batch was re-sent until it aged
- * out of the queue, taking newer events with it. 408 and 429 are the two 4xx that genuinely mean
- * "later", so they keep their retry.
+ * @internal
  */
-export function classifyStatus(status: number): SendOutcome {
-  if (status >= 200 && status < 300) return "sent";
-  if (status === 408 || status === 429) return "retry";
-  if (status >= 400 && status < 500) return "drop";
-  return "retry";
-}
-
-async function sendRequest(payload: string, endpoint: string, retryCount: number, retryBaseMs: number): Promise<SendOutcome> {
-  // Only beacon on same-origin to avoid CORS credential quirks
-  if (isSameOrigin(endpoint)) {
-    try {
-      if (navigator.sendBeacon) {
-        const blob = new Blob([payload], { type: "application/json" });
-        const ok = navigator.sendBeacon(endpoint, blob);
-        if (ok) return "sent";
-      }
-    } catch {}
-  }
-
-  // A body over the cap would be refused outright with keepalive set, so an oversized batch trades
-  // surviving unload for being delivered at all. The caller keeps batches under the limit, so this
-  // only engages for a single event that is too large to split.
-  const keepalive = byteLength(payload) <= MAX_KEEPALIVE_BYTES;
-
-  for (let attempt = 0; attempt <= retryCount; attempt++) {
-    try {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: payload,
-        keepalive,
-        credentials: "omit",
-      });
-
-      const outcome = classifyStatus(res.status);
-      if (outcome !== "retry") return outcome;
-    } catch {
-      // Network-level failure: no verdict from the server, so it is worth another attempt.
-    }
-    if (attempt < retryCount) await sleep(retryBaseMs * Math.pow(2, attempt));
-  }
-  return "retry";
-}
-
-// =========================
-// Auto instrumentation
-// =========================
-
-/**
- * The Telegram WebApp lifecycle events worth recording, the canonical category each belongs to, and
- * the handler-argument fields kept from it.
- *
- * `keep` is an allow-list rather than a filter because two of these events hand the app content the
- * user did not choose to send us: `qrTextReceived` and `clipboardTextReceived` both carry a `data`
- * field holding scanned or pasted text. That the scan happened is analytics; its contents are the
- * user's. They are recorded with no payload at all.
- *
- * Unknown events are simply absent on older clients — `onEvent` accepts the subscription and never
- * fires, which is the correct outcome and needs no version gate.
- */
-const TG_LIFECYCLE: Array<{ event: string; name: string; type: EventType; keep?: string[] }> = [
-  { event: "mainButtonClicked", name: "tg_main_button_clicked", type: "interaction" },
-  { event: "secondaryButtonClicked", name: "tg_secondary_button_clicked", type: "interaction" },
-  { event: "backButtonClicked", name: "tg_back_button_clicked", type: "interaction" },
-  { event: "settingsButtonClicked", name: "tg_settings_button_clicked", type: "interaction" },
-  { event: "popupClosed", name: "tg_popup_closed", type: "interaction", keep: ["button_id"] },
-  { event: "writeAccessRequested", name: "tg_write_access_requested", type: "interaction", keep: ["status"] },
-  { event: "contactRequested", name: "tg_contact_requested", type: "interaction", keep: ["status"] },
-  { event: "qrTextReceived", name: "tg_qr_text_received", type: "interaction" },
-  { event: "clipboardTextReceived", name: "tg_clipboard_text_received", type: "interaction" },
-  { event: "invoiceClosed", name: "tg_invoice_closed", type: "payment", keep: ["status"] },
-  { event: "themeChanged", name: "tg_theme_changed", type: "platform" },
-  { event: "viewportChanged", name: "tg_viewport_changed", type: "platform" },
-  { event: "fullscreenChanged", name: "tg_fullscreen_changed", type: "platform" },
-  { event: "fullscreenFailed", name: "tg_fullscreen_failed", type: "platform", keep: ["error"] },
-  { event: "activated", name: "tg_activated", type: "platform" },
-  { event: "deactivated", name: "tg_deactivated", type: "platform" },
-];
-
-function attachAuto(client: MetrioxClient, autoOptions: AutoOptions) {
-  const enabled = mergeAuto(autoOptions);
-  const cleanups: Array<() => void> = [];
-
-  if (enabled.page) {
-    client.page("page_view", { path: location.pathname + location.search, title: document.title });
-  }
-
-  if (enabled.nav) {
-    const origPushState = history.pushState;
-
-    function trackNav() {
-      client.page("navigation", { path: location.pathname + location.search, title: document.title });
-    }
-
-    history.pushState = function () {
-      // @ts-ignore - forward args
-      origPushState.apply(history, arguments as any);
-      trackNav();
-    } as any;
-
-    const onPop = () => trackNav();
-    window.addEventListener("popstate", onPop);
-
-    cleanups.push(() => {
-      history.pushState = origPushState;
-      window.removeEventListener("popstate", onPop);
-    });
-  }
-
-  if (enabled.clicks) {
-    const onClick = (e: Event) => {
-      const el = (e.target as Element | null)?.closest?.("[data-mx]");
-      if (!el) return;
-      client.interaction("click", { mx: el.getAttribute("data-mx") || "", tag: el.tagName, id: el.id || "" });
-    };
-
-    document.addEventListener("click", onClick, true);
-    cleanups.push(() => document.removeEventListener("click", onClick, true));
-  }
-
-  if (enabled.forms) {
-    const onSubmit = (e: Event) => {
-      const form = e.target as HTMLFormElement;
-      if (!(form instanceof HTMLFormElement)) return;
-      client.interaction("form_submit", { formId: form.id || "", method: form.method || "", action: form.action || "" });
-    };
-
-    document.addEventListener("submit", onSubmit, true);
-    cleanups.push(() => document.removeEventListener("submit", onSubmit, true));
-  }
-
-  if (enabled.errors) {
-    const onError = (e: ErrorEvent) => {
-      (client as any).track("error_unhandled", { message: e.message || "", source: e.filename || "", line: e.lineno || 0, col: e.colno || 0 });
-    };
-
-    const onRejection = (e: PromiseRejectionEvent) => {
-      (client as any).track("promise_rejection", { message: String((e as any).reason?.message || (e as any).reason || "") });
-    };
-
-    window.addEventListener("error", onError);
-    window.addEventListener("unhandledrejection", onRejection as EventListener);
-
-    cleanups.push(() => {
-      window.removeEventListener("error", onError);
-      window.removeEventListener("unhandledrejection", onRejection as EventListener);
-    });
-  }
-
-  if (enabled.tg) {
-    const wa = tgWebApp();
-    let lastViewportH: number | null = null;
-
-    if (typeof wa?.onEvent === "function") {
-      for (const spec of TG_LIFECYCLE) {
-        const handler = (arg?: any) => {
-          // The viewport is the one subscription here that fires without the user doing anything,
-          // and it fires in bursts: every frame of an animated resize, then the settled value, and
-          // the same settled value again on the way back. Unfiltered, opening the keyboard once can
-          // enqueue a dozen events that each carry the full context block — enough to push the
-          // maxQueue eviction that drops the purchase event the customer actually cared about.
-          //
-          // Two filters, because they catch different things: isStateStable drops the intermediate
-          // frames of one gesture, and the height comparison drops a settled value we already
-          // reported. Only a viewport the user has not been in before is worth an event.
-          if (spec.event === "viewportChanged") {
-            if (arg && arg.isStateStable === false) return;
-
-            const h = typeof wa.viewportHeight === "number" ? Math.round(wa.viewportHeight) : null;
-            if (h !== null && h === lastViewportH) return;
-            lastViewportH = h;
-          }
-
-          const props: Record<string, any> = {};
-          for (const key of spec.keep || []) {
-            const value = arg?.[key];
-            if (value != null) props[key] = value;
-          }
-
-          client.track(spec.name, props, { type: spec.type });
-        };
-
-        try {
-          wa.onEvent(spec.event, handler);
-        } catch {
-          continue;
-        }
-
-        cleanups.push(() => {
-          try {
-            wa.offEvent?.(spec.event, handler);
-          } catch {}
-        });
-      }
-    }
-  }
-
-  return function cleanup() {
-    for (const fn of cleanups) {
-      try {
-        fn();
-      } catch {}
-    }
-  };
-}
-
-// =========================
-// Client init
-// =========================
-export function init(config: Config): MetrioxClient {
+export function createClient(config: Config): StartableClient {
   // projectId is not checked: the ingest derives the project from the bot and refuses to trust a
   // caller-supplied one, so demanding it here only blocked correct integrations.
   if (!config?.botId) throw new Error("botId required");
 
-  const opts = {
-    flushMs: config.flushMs ?? DEFAULTS.flushMs,
-    maxBatch: config.maxBatch ?? DEFAULTS.maxBatch,
-    maxQueue: config.maxQueue ?? DEFAULTS.maxQueue,
-    retryBaseMs: config.retryBaseMs ?? DEFAULTS.retryBaseMs,
-    retryCount: config.retryCount ?? DEFAULTS.retryCount,
-    auto: config.auto ?? DEFAULTS.auto,
-    context: config.context ?? DEFAULTS.context,
-    endpoint: config.endpoint || DEFAULT_ENDPOINT,
-  };
+  const opts = { ...DEFAULTS, ...defined(config), endpoint: config.endpoint || DEFAULT_ENDPOINT };
+  const auto = mergeAuto(opts.auto);
+  const log = opts.debug ? (...args: any[]) => console.log("[metriox]", ...args) : noLog;
+  const createdAt = new Date();
 
-  const state = {
-    botId: config.botId,
+  let alive = true;
+  let started = false;
+  let seq = 0;
+  let cleanups: Array<() => void> = [];
+  /** app_opened, until it is known whose first opening it may be. */
+  let opening: any;
+
+  const visit = () => visitOf(opts.botId) || newVisit(opts.botId, uuid());
+
+  let device: Record<string, any> | null = null;
+  const readDevice = () => {
+    device = opts.context ? collectStaticContext("", opts.telegram) : null;
+  };
+  if (hasDom()) readDevice();
+
+  const delivery = createDelivery({
+    ...opts,
     auth: config.auth,
-    queue: [] as any[],
-    timer: null as any,
-    flushing: false,
-    alive: true,
-    cleanupFns: [] as Array<() => void>,
-    // Identifies this launch. The server derives a session id too, but per user per *calendar day*
-    // — which cannot separate two openings of the app, and that is the question a Mini App is
-    // usually asked.
-    sessionId: uuid(),
-    seq: 0,
-  };
+    log,
+    onUser(userId) {
+      if (!opening) return;
+      // Only what storage knows: a person who cleared it, or came from another device, looks new again.
+      const key = `mx.seen.${opts.botId}.${userId}`;
+      try {
+        const first = !localStorage.getItem(key);
+        localStorage.setItem(key, "1");
+        opening.PropsBool = { ...opening.PropsBool, first_open: first };
+      } catch {
+        // No storage, no answer. Saying "first" every time would be worse than saying nothing.
+      }
+      opening = undefined;
+    },
+  });
 
-  const staticContext = opts.context ? collectStaticContext(state.sessionId) : null;
+  function record(type: EventType, name: string, props?: Record<string, any>, text?: string, at = new Date()) {
+    // A server render has no user session to attribute anything to.
+    if (!alive || !hasDom()) return;
 
-  function baseProps(extra?: Record<string, any>) {
-    const p: Record<string, any> = staticContext
-      ? Object.assign({}, staticContext, collectDynamicContext(), extra)
-      : Object.assign({}, extra);
+    const all: Record<string, any> = {
+      ...(device && { ...device, session_id: visit().sessionId, ...visit().source, ...collectDynamicContext(), ...props, seq: seq++ }),
+      ...(!device && props),
+      sdk: SDK_NAME,
+      sdk_version: SDK_VERSION,
+    };
 
-    if (staticContext) p.seq = state.seq++;
-
-    p.sdk = SDK_NAME;
-    p.sdk_version = SDK_VERSION;
-    return p;
-  }
-
-  function scheduleFlush() {
-    if (!state.alive || state.timer) return;
-    state.timer = setTimeout(() => {
-      state.timer = null;
-      flush();
-    }, opts.flushMs);
-  }
-
-  function enqueue(evt: any) {
-    if (!state.alive) return;
-
-    if (state.queue.length >= opts.maxQueue) {
-      state.queue.splice(0, state.queue.length - opts.maxQueue + 1);
-    }
-
-    state.queue.push(evt);
-
-    if (state.queue.length >= opts.maxBatch) flush();
-    else scheduleFlush();
-  }
-
-  function pushEvent(eventType: EventType, eventName: string, props?: Record<string, any>, text?: string) {
-    enqueue({
+    const event = {
       EventId: uuid(),
-      EventType: eventType,
-      EventName: String(eventName),
-      EventDate: new Date().toISOString(),
-      Text: text,
-      ...splitProps(baseProps(props)),
-    });
+      EventType: type,
+      EventName: String(name),
+      EventDate: at.toISOString(),
+      Text: text == null ? undefined : String(text),
+      ...splitProps(all),
+    };
+    delivery.add(event);
+    return event;
   }
 
-  async function resolveInitData() {
-    if (typeof state.auth === "function") {
-      const v = await (state.auth as () => Promise<any>)();
-      return v?.initData ?? "";
-    }
-    if (state.auth && typeof state.auth === "object") {
-      return (state.auth as any).initData ?? "";
-    }
-    return (globalThis as any).Telegram?.WebApp?.initData ?? "";
+  /** Ends the current stretch on screen and returns how long it was. */
+  function leaveScreen() {
+    const v = visit();
+    const ms = v.shownAt === null ? 0 : Math.round(performance.now() - v.shownAt);
+    v.shownAt = null;
+    v.activeMs += ms;
+    return ms;
   }
 
-  async function flush() {
-    // Delivery reads location (same-origin test) and navigator (beacon), and there is no signed
-    // initData on a server anyway — Telegram only hands it to the browser. Anything recorded during
-    // a render belongs to a realm that cannot deliver it, so it is dropped rather than queued for a
-    // send that will never come.
-    if (!hasDom()) {
-      state.queue.length = 0;
-      return;
-    }
-
-    if (!state.alive || state.flushing || !state.queue.length) return;
-    state.flushing = true;
-
-    try {
-      const events = state.queue.splice(0, opts.maxBatch);
-      const initData = await resolveInitData();
-
-      // No ProjectId: the endpoint has no such field and resolves the project from the bot.
-      const serialize = (batch: any[]) =>
-        JSON.stringify({
-          BotId: state.botId,
-          Auth: {
-            InitData: initData || "",
-          },
-          Events: batch,
-        });
-
-      // maxBatch counts events, which says nothing about bytes — 20 events carrying max-length
-      // string properties are far past what a keepalive request may hold. Hand the overflow back to
-      // the front of the queue instead of losing it, so it goes out in the next flush.
-      let payload = serialize(events);
-      while (events.length > 1 && byteLength(payload) > MAX_KEEPALIVE_BYTES) {
-        state.queue.unshift(events.pop()!);
-        payload = serialize(events);
-      }
-
-      const outcome = await sendRequest(payload, opts.endpoint, opts.retryCount, opts.retryBaseMs);
-
-      // "drop" means the server gave a verdict this batch can never pass — re-queueing it would
-      // block every later event behind a batch that will fail identically forever.
-      if (outcome === "retry") {
-        state.queue = events.concat(state.queue);
-        scheduleFlush();
-      } else if (state.queue.length) {
-        scheduleFlush();
-      }
-    } finally {
-      state.flushing = false;
-    }
+  function onHide() {
+    if (auto.session && visit().shownAt !== null) record("platform", "app_hidden", { active_ms: leaveScreen(), total_active_ms: visit().activeMs });
+    delivery.hide(false);
   }
 
-  const client: MetrioxClient = {
+  function onShow() {
+    if (!onScreen()) return;
+    if (visit().closed) {
+      // Restored whole after it was closed: a new opening, not more of the old one.
+      newVisit(opts.botId, uuid());
+      openApp(new Date(), { first_open: false });
+      opening = undefined;
+    }
+    visit().shownAt ??= performance.now();
+    delivery.show();
+  }
+
+  function onClose() {
+    const v = visit();
+    if (auto.session && !v.closed) {
+      v.closed = true;
+      record("platform", "app_closed", { active_ms: leaveScreen(), total_active_ms: v.activeMs });
+    }
+    delivery.hide(true);
+  }
+
+  function openApp(at: Date, props?: Record<string, any>) {
+    if (!auto.session || visit().opened) return;
+    visit().opened = true;
+    opening = record("platform", "app_opened", props, undefined, at);
+  }
+
+  function listen(target: EventTarget, event: string, fn: () => void) {
+    target.addEventListener(event, fn);
+    cleanups.push(() => target.removeEventListener(event, fn));
+  }
+
+  const client: StartableClient = {
+    botId: opts.botId,
+
     // "custom" and "page" were not $event.type values — the server coerced both to "platform" and
     // attached an event_type_unknown warning to every single event. Send what it stores.
     track(name, props, options) {
-      pushEvent(coerceEventType(options?.type), name, props, options?.text);
+      record(coerceEventType(options?.type), name, props, options?.text);
     },
     page(name, props) {
-      pushEvent("platform", name, props);
+      record("platform", name, props);
     },
     interaction(name, props) {
-      pushEvent("interaction", name, props);
+      record("interaction", name, props);
     },
-    flush,
+    payment({ amount, currency, ...props }) {
+      // A price in the wrong unit would be added to the others without anybody noticing.
+      const usable = Number.isSafeInteger(amount) && amount >= 0;
+      if (!usable) console.warn(`[metriox] payment(): amount must be a whole number of the smallest unit, got ${amount}. Recorded without it.`);
+      record("payment", "app_payment", { ...props, ...(usable && { amount }), currency: String(currency || "").toUpperCase() });
+    },
+    flush: () => delivery.flush(),
+
+    start() {
+      if (started) return;
+      alive = started = true;
+
+      // On a server render there is nothing to listen to: the caller can hold the client and call track()
+      // on it, and the instance created in the browser is the one that records.
+      if (!hasDom()) return;
+
+      visit(); // from here on the time on screen and the address are known
+      openApp(createdAt);
+      cleanups.push(watchPage(client, auto, visit));
+      cleanups.push(
+        whenTelegramLoads(() => {
+          readDevice();
+          if (auto.tg) cleanups.push(watchTelegram(client, visit));
+          delivery.retryNow();
+        }),
+      );
+
+      // A Mini App closed from the Telegram UI can be torn down without ever reporting hidden, and iOS
+      // WebViews are the usual offender, so pagehide is watched as well.
+      listen(document, "visibilitychange", () => (onScreen() ? onShow() : onHide()));
+      listen(window, "pagehide", onClose);
+      listen(window, "pageshow", onShow);
+      listen(window, "online", () => delivery.retryNow());
+      delivery.start();
+    },
+
     shutdown() {
-      state.alive = false;
-      if (state.timer) clearTimeout(state.timer);
-      state.timer = null;
-
-      for (const fn of state.cleanupFns) {
-        try {
-          fn();
-        } catch {}
-      }
-      state.cleanupFns = [];
+      for (const fn of cleanups.splice(0)) safe(fn);
+      delivery.stop();
+      alive = started = false;
     },
   };
 
-  // Everything below needs a browser. On a server render there is nothing to listen to and no user
-  // session to attribute, so the client is handed back inert rather than half-built: the caller can
-  // still hold it and call track() on it, and the client-side instance records for real after
-  // hydration. Note this must precede attachAuto — that is where `auto: true` reads location and
-  // document, which is the form a Nuxt or SvelteKit page is most likely to be written in.
-  if (!hasDom()) return client;
+  return client;
+}
 
-  if (opts.auto) {
-    state.cleanupFns.push(attachAuto(client, opts.auto));
-  }
+/** The config without the options left undefined, which would otherwise replace their defaults. */
+function defined(config: Config): Config {
+  return Object.fromEntries(Object.entries(config).filter(([, v]) => v !== undefined)) as unknown as Config;
+}
 
-  const onVis = () => {
-    if (document.visibilityState === "hidden") client.flush();
-  };
-  document.addEventListener("visibilitychange", onVis);
-  state.cleanupFns.push(() => document.removeEventListener("visibilitychange", onVis));
-
-  // visibilitychange alone loses the last batch on the platforms that matter most here: a Mini App
-  // closed from the Telegram UI can be torn down without ever reporting hidden, and iOS WebViews
-  // are the usual offender. pagehide fires in that path.
-  const onPageHide = () => client.flush();
-  window.addEventListener("pagehide", onPageHide);
-  state.cleanupFns.push(() => window.removeEventListener("pagehide", onPageHide));
-
+export function init(config: Config): MetrioxClient {
+  const client = createClient(config);
+  client.start();
   return client;
 }
 
 // expose global for legacy consumers
 (globalThis as any).MetrioxTG = {
   init,
+  tagTelegramLinks,
   serializeInlineKeyboard,
   serializeMessageEntities,
   telegramEventId,

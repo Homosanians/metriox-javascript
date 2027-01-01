@@ -7,15 +7,17 @@
 | Option        | Type                               | Required | Default | Description                                      |
 | ------------- | ---------------------------------- | -------: | ------: | ------------------------------------------------ |
 | `botId`       | `string` (Guid)                    |       ✅ |       — | Your bot id                                      |
-| `auth`        | `() => ({initData}) \| {initData}` |       ✅ |       — | Telegram auth payload provider                   |
+| `auth`        | `() => ({initData}) \| {initData}` |       ❌ | Telegram's own | Where `initData` comes from. May return a promise |
 | `auto`        | `boolean \| object`                |       ❌ | `false` | Enable automatic tracking                        |
 | `context`     | `boolean`                          |       ❌ |  `true` | Attach the WebApp/browser context to every event |
 | `flushMs`     | `number`                           |       ❌ |  `5000` | Flush interval in ms                             |
 | `maxBatch`    | `number`                           |       ❌ |    `20` | Max events per request                           |
-| `maxQueue`    | `number`                           |       ❌ |   `500` | Max queued events in memory                      |
+| `maxQueue`    | `number`                           |       ❌ |   `500` | Max events waiting to be sent                    |
 | `retryCount`  | `number`                           |       ❌ |     `2` | Fetch retry attempts                             |
 | `retryBaseMs` | `number`                           |       ❌ |   `400` | Base retry delay (exponential backoff)           |
 | `endpoint`    | `string`                           |       ❌ |  hosted | Full ingest URL (self-hosting, staging, local)   |
+| `telegram`    | `{platform, version, colorScheme}` |       ❌ |       — | Client details when `window.Telegram` is absent  |
+| `debug`       | `boolean`                          |       ❌ | `false` | Log what was sent or refused, and why            |
 | `projectId`   | `string` (Guid)                    |       ❌ |       — | Deprecated and ignored — see below               |
 
 `projectId` no longer does anything and is no longer required. The ingest resolves the owning project from `botId` itself and deliberately refuses to trust a caller-supplied project id, so passing one only ever looked like it mattered. The field is still accepted so existing code keeps compiling.
@@ -27,16 +29,16 @@
 <script>
   const mx = window.MetrioxTG.init({
     botId: "<YOUR_BOT_ID>",
-
-    auth: () => ({ initData: window.Telegram?.WebApp?.initData || "" }),
-
     auto: true
   });
 
   mx.track("user_start", { appVersion: "prod/1.2.1", userCredits: 1999, boosterActive: true });
 
   // A custom event may name its category; without one it is recorded as "platform"
-  mx.track("purchase_completed", { price: 299 }, { type: "payment" });
+  mx.track("plan_selected", { plan: "pro" }, { type: "interaction" });
+
+  // Money goes in the currency's smallest unit: 299 roubles
+  mx.payment({ amount: 29900, currency: "RUB", plan: "pro" });
 
   // Force send immediately
   mx.flush();
@@ -57,15 +59,53 @@ With `context: true` (the default) every event carries the launch and device con
 
 Nothing from `initData` is re-sent: the user, chat type, chat instance and start param are derived server-side from the signed string, so the SDK spends no bytes on them.
 
-`auto: true` additionally records page views, SPA navigation, `data-mx` clicks, form submits, unhandled errors, and Telegram lifecycle events — main/secondary/back/settings button presses, popup and invoice results, and theme, viewport, fullscreen and activation changes. QR and clipboard callbacks are recorded as occurrences only; the scanned or pasted text is never sent.
+The source of the launch is added as well, when the address of the page names it: `mx_source` and the `utm_*` tags. Put `?mx_source=menu` into the address behind a bot's menu button and every event of that launch says so.
 
-Enable a subset with an object, e.g. `auto: { page: true, tg: true }`.
+`auto: true` additionally records the following. Enable a subset with an object, e.g. `auto: { page: true, tg: true }`.
+
+| Key       | Events                                                | What they say                                                                        |
+| --------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `session` | `app_opened`, `app_hidden`, `app_closed`              | `first_open`; `active_ms` and `total_active_ms`, the time the app was on screen      |
+| `page`    | `page_view`                                           | The screen the app opened on                                                         |
+| `nav`     | `navigation`                                          | Every change of screen in a single-page app, hash routers included                   |
+| `clicks`  | `click`                                               | `label`, the words on the button or link; `mx`, the value of `data-mx`; `tag`, `id`  |
+| `forms`   | `form_submit`                                         | `formId`, `method`, `action`. Never the contents                                     |
+| `errors`  | `error_unhandled`, `promise_rejection`                | The message and the place                                                            |
+| `tg`      | `tg_main_button_clicked`, `tg_invoice_closed` and others | Telegram's buttons, popups, permissions, invoices, sharing, home screen, theme, size |
+
+**Clicks.** `clicks: true` records every button and link, `clicks: "tagged"` only elements with `data-mx`, `false` none. The label is at most 100 characters. Text a person typed is never read. A button that shows somebody's name or other private words can be left out with `data-mx-ignore` on it or on anything around it:
+
+```html
+<button data-mx="buy_now">Buy</button>
+<div data-mx-ignore><button>Chat with Ann</button></div>
+```
+
+**Sessions.** A session is one opening of the app, from load to close, and all its events share `session_id`. Hiding the app and coming back is the same session. Each `app_hidden` and the one `app_closed` carry the time on screen since the previous one, so the sum of `active_ms` is the time spent. `first_open` is what this device remembers about this person and this bot: after the storage is cleared, or on another device, it is `true` again, and where there is no storage it is absent.
+
+**Telegram.** Scanned and pasted text, a location and the biometric token are never sent, only that the event happened. Without `window.Telegram` there are no such events.
+
+### Payments
+
+`mx.payment({ amount, currency })` records `app_payment`. `amount` is a whole number of the smallest unit: 29900 for 299 roubles, 5 for 5 Telegram Stars (`XTR`). Sum the `amount` property to chart it, and filter by `currency`.
+
+This is not proof of payment. It comes from a browser, and a browser can be made to send anything. Reports of confirmed payments read `successful_payment`, which comes from the bot, and do not count `app_payment`.
+
+Fractions work in any property: `{ price: 299.5 }` can be summed. Keep money whole all the same, because Metriox stores a fraction with about seven digits.
 
 ### Frameworks
 
 `init()` is safe to call during a server render: it detects the absence of a DOM, skips every listener, and hands back a client whose methods are inert. Nothing needs a `typeof window` guard at the call site. The browser instance created during hydration is the one that records.
 
 What still matters is *where* you call it, because a Mini App only has `initData` in the browser.
+
+`auth` can be left out wherever Telegram's own `telegram-web-app.js` is loaded, now or later. With another library, pass what it knows:
+
+```js
+import { retrieveLaunchParams, retrieveRawInitData } from "@telegram-apps/sdk";
+
+const { tgWebAppPlatform, tgWebAppVersion } = retrieveLaunchParams();
+init({ botId: "<BOT_ID>", auth: () => ({ initData: retrieveRawInitData() }), telegram: { platform: tgWebAppPlatform, version: tgWebAppVersion } });
+```
 
 **Plain JS** — the IIFE bundle exposes `window.MetrioxTG`; see the snippet above.
 
@@ -74,10 +114,10 @@ What still matters is *where* you call it, because a Mini App only has `initData
 ```jsx
 import { MetrioxProvider } from "metriox-javascript/react";
 
-<MetrioxProvider config={{ botId: "<BOT_ID>", auth: () => ({ initData: window.Telegram?.WebApp?.initData || "" }) }} />;
+<MetrioxProvider config={{ botId: "<BOT_ID>" }} />;
 ```
 
-In the App Router, put it in a `"use client"` component.
+In the App Router, put it in a `"use client"` component. The provider keeps one client however often it renders, also under `StrictMode`. Its own `auto` prop (`true` or `"tagged"`) records clicks and form submits inside the provider only; together with `config.auto` a click still counts once.
 
 **Vue / Nuxt**
 
@@ -86,7 +126,7 @@ import { onMounted } from "vue";
 import { init } from "metriox-javascript";
 
 onMounted(() => {
-  const mx = init({ botId: "<BOT_ID>", auth: () => ({ initData: window.Telegram?.WebApp?.initData || "" }), auto: true });
+  const mx = init({ botId: "<BOT_ID>", auto: true });
 });
 ```
 
@@ -97,7 +137,7 @@ import { onMount } from "svelte";
 import { init } from "metriox-javascript";
 
 onMount(() => {
-  const mx = init({ botId: "<BOT_ID>", auth: () => ({ initData: window.Telegram?.WebApp?.initData || "" }), auto: true });
+  const mx = init({ botId: "<BOT_ID>", auto: true });
   return () => mx.shutdown();
 });
 ```
@@ -113,7 +153,7 @@ export class AppComponent implements OnInit, OnDestroy {
   private mx?: MetrioxClient;
 
   ngOnInit() {
-    this.mx = init({ botId: "<BOT_ID>", auth: () => ({ initData: window.Telegram?.WebApp?.initData || "" }), auto: true });
+    this.mx = init({ botId: "<BOT_ID>", auto: true });
   }
 
   ngOnDestroy() {
@@ -124,15 +164,39 @@ export class AppComponent implements OnInit, OnDestroy {
 
 ### Delivery
 
+Events wait in a queue of `maxQueue` and leave every `flushMs`, or as soon as there are `maxBatch` of them. When the app is hidden or closed, and on `shutdown()`, everything left is sent at once.
+
+What could not be sent is kept in `localStorage` for up to three days and goes out at the next launch, with its own id and time. It is kept apart for each bot and each Telegram user, so one account's events are never sent as another's. `initData` is never stored. An event whose request was already on its way when the app closed is not sent again, because it would be counted twice; if the connection drops in that very moment, it is lost.
+
+Without `initData` nothing can be sent. The events wait until there is some, and the console says so once. Telegram signs `initData` at launch and never renews it, so after the time the server accepts it events wait for the next launch.
+
 A batch is retried on network failure, `408`, `429` and any `5xx`. Any other `4xx` is a verdict the batch cannot pass, so it is dropped rather than re-queued — retrying it forever would hold back every event behind it.
 
-A request is also bounded by size, not just by `maxBatch`: browsers cap a `keepalive` body at 64KB and reject anything larger outright, and `keepalive` is what lets the flush on app close finish at all. Events that do not fit go back to the front of the queue and leave in the next request, so a batch may be smaller than `maxBatch` when properties are large.
+A request is also bounded by size, not just by `maxBatch`: browsers allow 64KB in all `keepalive` requests of a page together, and `keepalive` is what lets the flush on app close finish at all. So a batch may be smaller than `maxBatch` when properties are large, and what does not fit as the app closes waits for the next launch.
 
 Events are POSTed to Metriox's hosted ingest unless `endpoint` says otherwise:
 
 ```js
-init({ botId: "<BOT_ID>", auth, endpoint: "https://ingest.example.com/tg/webapp" });
+init({ botId: "<BOT_ID>", endpoint: "https://ingest.example.com/tg/webapp" });
 ```
+
+### On an ordinary website
+
+The SDK needs Telegram's `initData`, so on a website outside Telegram it records nothing. `init()` is harmless there.
+
+What a website can do is pass its advertising tags on to the bot. `tagTelegramLinks()` finds links to a bot on the page and puts the UTM tags from the page's address into them, in the format Metriox reads:
+
+```html
+<script src="https://cdn.jsdelivr.net/npm/metriox-javascript/dist/metriox-tg-webapp.min.js"></script>
+<script>
+  // The page was opened as /?utm_source=google&utm_campaign=june
+  MetrioxTG.tagTelegramLinks();
+  // https://t.me/my_bot       ->  https://t.me/my_bot?start=source-google_campaign-june
+  // https://t.me/my_bot/shop  ->  https://t.me/my_bot/shop?startapp=source-google_campaign-june
+</script>
+```
+
+Call it after the links are on the page, and again after adding more. A link that already has a `start` value is not changed. Only names that end in `bot` are taken for bots; name the others with `tagTelegramLinks({ bots: ["shop"] })`. Telegram allows 64 characters there, so a tag that does not fit is left out.
 
 ---
 
@@ -159,7 +223,7 @@ The package exports a React entry at `metriox-javascript/react`. This build mark
 
 #### Example app
 
-A minimal example app is provided at `example/react` to demonstrate provider-level initialization, `eventProperties`, render-prop helpers, and opt-in `auto` instrumentation (captures `data-mx` clicks/submits inside provider subtree).
+A minimal example app is provided at `example/react` to demonstrate provider-level initialization, `eventProperties`, render-prop helpers, and opt-in `auto` instrumentation (captures clicks and submits inside provider subtree).
 
 Quick start:
 
