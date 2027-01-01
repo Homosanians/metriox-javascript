@@ -278,11 +278,8 @@ export interface TgInlineKeyboardMarkup {
  * Attach the result as `tg.inline_keyboard` on a Telegram message event, alongside
  * `tg.from_is_bot: true` (e.g. a Node bot reporting its own send).
  *
- * This works from a WebApp too. It did not use to: the ingest promotes reserved `tg.*` keys into
- * `$tg` only for platform-origin events, and the WebApp mapper wrote its own `"webapp"` literal
- * that nothing downstream recognised, so these events were classified as custom and never promoted
- * (audit A3). The mapper now stamps the shared `"platform"` literal on every WebApp event, so a
- * `tg.inline_keyboard` sent from here lands in `$tg` like any other producer's.
+ * Send it from a server, not from a Mini App. A Mini App runs in the visitor's browser, so the ingest
+ * drops the `tg.*` fields it sends, apart from the deep link.
  */
 export function serializeInlineKeyboard(markup?: TgInlineKeyboardMarkup | null): string | null {
   const rows = markup?.inline_keyboard;
@@ -322,8 +319,8 @@ export const MAX_MESSAGE_ENTITIES = 64;
  *
  * Telegram never sends formatted text — it sends plain text plus these offset/length spans — so
  * without them a message's formatting cannot be recovered at all, only counted. Attach the result as
- * `tg.entities` on a Telegram message event, the same way as {@link serializeInlineKeyboard} — and,
- * as noted there, WebApp events reach `$tg` too now.
+ * `tg.entities` on a Telegram message event, the same way as {@link serializeInlineKeyboard}, and from
+ * a server too.
  *
  * Keys are the Bot API's own `MessageEntity` field names (`type`/`offset`/`length`/`url`); they were
  * single letters (`t`/`o`/`l`/`u`) before 2026-07-26, which Metriox still reads.

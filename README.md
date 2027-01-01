@@ -213,7 +213,7 @@ serializeInlineKeyboard({
 // => '[{"text":"Buy","callback_data":"buy"},{"text":"Docs","url":"https://metriox.com"}]'
 ```
 
-Send the result as `tg.inline_keyboard` on a Telegram message event, alongside `tg.from_is_bot: true` so it renders as a bot → user message. This is usually done server-side, since the Bot API never reports a bot's own sends. It works from a WebApp too: WebApp events used to be classified as custom and skipped `$tg` promotion entirely, but the ingest now stamps them platform-origin like every other Telegram-derived event. Returns `null` when there is nothing to record.
+Send the result as `tg.inline_keyboard` on a Telegram message event, alongside `tg.from_is_bot: true` so it renders as a bot → user message. Do this on your server, since the Bot API never reports a bot's own sends. It does not work from a Mini App: that code runs in the visitor's browser, so the server drops `tg.*` fields sent from there, and stores an event named after a Telegram one, such as `message`, as `app_message`. Returns `null` when there is nothing to record.
 
 ---
 
