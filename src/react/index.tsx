@@ -1,7 +1,8 @@
 /** @format */
 
-import React, { createContext, useContext, useEffect, useRef, useState, useMemo } from "react";
-import { init as sdkInit, Config, MetrioxClient } from "../index";
+import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useMemo } from "react";
+import { watchClicks, watchForms } from "../auto.js";
+import { createClient, type Config, type MetrioxClient, type StartableClient } from "../index.js";
 
 const MetrioxContext = createContext<MetrioxClient | null>(null);
 const EventContext = createContext<Record<string, any> | null>(null);
@@ -14,104 +15,66 @@ export interface MetrioxProviderProps {
   children?: React.ReactNode;
   // default event properties applied to all events (can be object or function)
   eventProperties?: EventProps;
-  // opt-in auto instrumentation for elements inside the provider
-  auto?: boolean;
+  // opt-in recording of clicks and form submits inside the provider; "tagged" limits clicks to data-mx
+  auto?: boolean | "tagged";
 }
 
-export function MetrioxProvider({ client: clientProp, config, children, eventProperties, auto = false }: MetrioxProviderProps) {
-  // If a client is passed use it. Otherwise when running in the browser initialize SDK synchronously so
-  // consumers that call `useMetriox()` during initial render don't throw.
-  const createdClientRef = React.useRef(false);
+/**
+ * The client a provider makes for itself out of `config`.
+ *
+ * Rendering only builds it: React may render a component and throw the result away, and a client that
+ * started there would keep listening with nobody to stop it. It starts when the provider is on the page.
+ * What children record before that waits in its queue.
+ */
+function useOwnClient(config: Config | undefined): StartableClient | null {
+  const latest = useRef(config);
+  latest.current = config;
 
-  const initialClient = ((): MetrioxClient | null => {
-    if (clientProp) return clientProp;
-    if (typeof window === "undefined") return null; // avoid initializing during SSR
-    if (!config) return null;
-    // sync init in browser
-    const c = sdkInit(config);
-    createdClientRef.current = true;
-    return c;
-  })();
+  // People write `config={{ ... }}` in place, so it is a new object every time. Only these two make it
+  // another client; `auth` is always taken from the latest render.
+  const client = useMemo(() => {
+    const first = latest.current;
+    if (!first) return null;
+    const auth = () => {
+      const a = (latest.current || first).auth;
+      return typeof a === "function" ? a() : a!;
+    };
+    return createClient({ ...first, auth: first.auth && auth });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config?.botId, config?.endpoint]);
 
-  const [client, setClient] = useState<MetrioxClient | null>(initialClient);
-  const clientRef = useRef<MetrioxClient | null>(initialClient ?? null);
-  const containerRef = useRef<HTMLElement | null>(null);
+  const stopping = useRef<{ client: StartableClient; timer: any } | null>(null);
 
-  useEffect(() => {
-    clientRef.current = client;
+  useBrowserLayoutEffect(() => {
+    if (!client) return;
+    // StrictMode unmounts and mounts again at once. The same client coming back was never really gone.
+    if (stopping.current?.client === client) clearTimeout(stopping.current.timer);
+    client.start();
+    return () => {
+      stopping.current = { client, timer: setTimeout(() => client.shutdown(), 0) };
+    };
   }, [client]);
 
-  // If the consumer passes a `client` prop after mount, prefer it and clean up our created client if any.
-  useEffect(() => {
-    if (clientProp) {
-      if (createdClientRef.current && client && client.shutdown) {
-        try {
-          client.shutdown();
-        } catch {}
-        createdClientRef.current = false;
-      }
-      setClient(clientProp);
-      return;
-    }
+  return client;
+}
 
-    // If we didn't create a client synchronously, but config appears after mount, initialize then.
-    if (!client && config && typeof window !== "undefined") {
-      const c = sdkInit(config);
-      setClient(c);
-      createdClientRef.current = true;
-      return () => {
-        try {
-          c.shutdown && c.shutdown();
-        } catch {}
-      };
-    }
+/** Before any child's effect, so that what children record comes after the app was opened. */
+const useBrowserLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
-    return;
-  }, [clientProp, config]);
-
-  // Ensure we shutdown any client we created when the provider unmounts
-  useEffect(() => {
-    return () => {
-      if (createdClientRef.current && client && client.shutdown) {
-        try {
-          client.shutdown();
-        } catch {}
-      }
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+export function MetrioxProvider({ client: given, config, children, eventProperties, auto = false }: MetrioxProviderProps) {
+  const own = useOwnClient(given ? undefined : config);
+  const client = given || own;
+  const containerRef = useRef<HTMLElement | null>(null);
 
   // compute top-level event properties
   const topProps = useMemo(() => (typeof eventProperties === "function" ? eventProperties({}) : (eventProperties ?? {})), [eventProperties]);
 
-  // Auto instrumentation: capture clicks / submits within provider subtree when `auto` is true
+  // Auto instrumentation: the same clicks and submits as the client's own `auto`, inside this subtree only
   useEffect(() => {
-    if (!auto || !client) return;
     const root = containerRef.current;
-    if (!root) return;
-
-    const onClick = (e: Event) => {
-      const el = (e.target as Element | null)?.closest?.("[data-mx]");
-      if (!el || !root.contains(el)) return;
-      const mx = el.getAttribute("data-mx") || "";
-      client.interaction("click", { mx, tag: el.tagName, id: el.id || "" });
-    };
-
-    const onSubmit = (e: Event) => {
-      const form = e.target as HTMLFormElement | null;
-      if (!form || !root.contains(form)) return;
-      client.interaction("form_submit", { formId: form.id || "", method: form.method || "", action: form.action || "" });
-    };
-
-    root.addEventListener("click", onClick, true);
-    root.addEventListener("submit", onSubmit, true);
-
-    return () => {
-      try {
-        root.removeEventListener("click", onClick, true);
-        root.removeEventListener("submit", onSubmit, true);
-      } catch {}
-    };
+    if (!auto || !client || !root) return;
+    const stop = [watchClicks(client, root, auto), watchForms(client, root)];
+    return () => stop.forEach((fn) => fn());
   }, [auto, client]);
 
   const providerContent = (
@@ -163,11 +126,15 @@ export function useLogEvent() {
 
 export function usePageView(name = "page_view", props: Record<string, any> = {}) {
   const client = useContext(MetrioxContext);
+  const seen = useRef<string | null>(null);
+  const view = JSON.stringify([name, props]);
   useEffect(() => {
-    if (!client) return;
+    // StrictMode runs every effect twice.
+    if (!client || seen.current === view) return;
+    seen.current = view;
     client.page(name, props);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, name, JSON.stringify(props)]);
+  }, [client, view]);
 }
 
 export function withMetriox<P extends object>(Component: React.ComponentType<P & { metriox: MetrioxClient }>) {
@@ -212,7 +179,11 @@ export function Metriox({ eventProperties, children }: MetrioxProps) {
 
 export function LogOnMount({ eventType, eventProperties }: { eventType: string; eventProperties?: Record<string, any> }) {
   const { logEvent } = useLogEvent();
+  const logged = useRef(false);
   useEffect(() => {
+    // StrictMode runs every effect twice.
+    if (logged.current) return;
+    logged.current = true;
     logEvent(eventType, eventProperties);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

@@ -1,6 +1,6 @@
 /** @format */
 
-import { init as sdkInit, Config, MetrioxClient } from "../index";
+import { init as sdkInit, type Config, type MetrioxClient } from "../index.js";
 
 let instance: MetrioxClient | null = null;
 

@@ -29,10 +29,16 @@ describe("helpers", () => {
     expect(splitProps({ a: "x".repeat(3000) }).PropsString.a).toHaveLength(3000);
   });
 
+  it("splitProps sends a fraction as text and as a number, unless 32 bits would change it", () => {
+    expect(splitProps({ a: 299.5, b: 0.1 })).toEqual({ PropsString: { a: "299.5", b: "0.1" }, PropsFloat: { a: 299.5, b: 0.1 } });
+    for (const v of [1_700_000_000.123, 1234567.89, 1e300, NaN, Infinity]) expect(splitProps({ v })).toEqual({ PropsString: { v: String(v) } });
+  });
+
   it("mergeAuto merges correctly", () => {
-    expect(mergeAuto(true)).toEqual({ page: true, nav: true, clicks: true, forms: true, errors: true, tg: true });
-    expect(mergeAuto(false)).toEqual({ page: false, nav: false, clicks: false, forms: false, errors: false, tg: false });
-    expect(mergeAuto({ page: true })).toEqual({ page: true, nav: false, clicks: false, forms: false, errors: false, tg: false });
+    expect(mergeAuto(true)).toEqual({ page: true, nav: true, clicks: true, forms: true, errors: true, tg: true, session: true });
+    expect(mergeAuto(false)).toEqual({ page: false, nav: false, clicks: false, forms: false, errors: false, tg: false, session: false });
+    expect(mergeAuto({ page: true })).toEqual({ page: true, nav: false, clicks: false, forms: false, errors: false, tg: false, session: false });
+    expect(mergeAuto({ clicks: "tagged" }).clicks).toBe("tagged");
   });
 });
 
@@ -120,6 +126,17 @@ describe("init & transport", () => {
   it("init throws on missing config", () => {
     // @ts-ignore
     expect(() => init({})).toThrow();
+  });
+
+  it("treats an option set to null as left out", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 202 });
+    (globalThis as any).fetch = mockFetch;
+    const c = init({ botId: "b", auth: { initData: "x" }, maxBatch: null, maxQueue: null } as any);
+    c.track("a");
+    c.track("b");
+    await c.flush();
+    expect(mockFetch.mock.calls.flatMap((x) => JSON.parse(x[1].body).Events)).toHaveLength(2);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
   it("init no longer demands a projectId the server refuses to trust", () => {
